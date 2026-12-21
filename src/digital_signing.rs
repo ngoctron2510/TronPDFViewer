@@ -336,26 +336,35 @@ pub fn list_token_certificates(
 // Signature Box Geometry Helpers (matching V1.5)
 // ============================================================================
 
-/// Natural size (100 %) of the signature image: pixels are mapped 1:1 to PDF points.
-pub fn natural_signature_size_pt(image_path: &Path) -> Result<(f32, f32)> {
-    let bytes = fs::read(image_path)
+/// Fit a UI visual rectangle to the signature image aspect ratio without stretching.
+pub fn fit_ui_rect_to_image(ui_rect: PdfRect, image_path: &Path) -> Result<PdfRect> {
+    let img_bytes = fs::read(image_path)
         .with_context(|| format!("Không thể đọc ảnh chữ ký: {}", image_path.display()))?;
-    let img = image::load_from_memory(&bytes).context("Ảnh chữ ký không hợp lệ.")?;
+    let img = image::load_from_memory(&img_bytes).context("Ảnh chữ ký không hợp lệ.")?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         bail!("Kích thước ảnh chữ ký không hợp lệ.");
     }
-    Ok((w as f32, h as f32))
+    let aspect = w as f32 / h as f32;
+    let bw = ui_rect.width().max(1.0);
+    let bh = ui_rect.height().max(1.0);
+    let box_ratio = bw / bh;
+    if box_ratio > aspect {
+        let new_w = bh * aspect;
+        let dx = (bw - new_w) * 0.5;
+        Ok(PdfRect::new(ui_rect.x0 + dx, ui_rect.y0, ui_rect.x1 - dx, ui_rect.y1))
+    } else {
+        let new_h = bw / aspect;
+        let dy = (bh - new_h) * 0.5;
+        Ok(PdfRect::new(ui_rect.x0, ui_rect.y0 + dy, ui_rect.x1, ui_rect.y1 - dy))
+    }
 }
 
-/// Find signature placement rectangles above text markers on pages (KySoPDF / V1.5 style).
-/// `image_size_pt` is the signature image's own (100 %) size: the image is placed above the
-/// marker text, centred on it, and never stretched.
+/// Find signature boxes above text markers on pages (KySoPDF / V1.5 style).
 pub fn find_text_signature_locations(
     pdf_bytes: &[u8],
     search_text: &str,
     mode: TextMatchMode,
-    image_size_pt: (f32, f32),
 ) -> Result<Vec<(usize, PdfRect)>> {
     let query = search_text.trim();
     if query.is_empty() {
@@ -368,22 +377,14 @@ pub fn find_text_signature_locations(
         let Some(pinfo) = pages.get(pno) else {
             continue;
         };
-        let (mut width, mut height) = image_size_pt;
-        if !(width.is_finite() && height.is_finite()) || width <= 0.0 || height <= 0.0 {
-            width = 150.0;
-            height = 100.0;
+        let width = 150.0_f32.min(pinfo.width_pt);
+        let height = 100.0_f32.min(pinfo.height_pt);
+        let x0 = marker.x0.clamp(0.0, (pinfo.width_pt - width).max(0.0));
+        let y1 = marker.y1;
+        let mut y0 = (y1 - height + marker.height()).max(0.0);
+        if y0 + height > pinfo.height_pt {
+            y0 = (pinfo.height_pt - height).max(0.0);
         }
-        // Never exceed the page while keeping the image ratio.
-        let shrink = (pinfo.width_pt / width)
-            .min(pinfo.height_pt / height)
-            .min(1.0);
-        width *= shrink;
-        height *= shrink;
-        let cx = (marker.x0 + marker.x1) * 0.5;
-        let x0 = (cx - width * 0.5).clamp(0.0, (pinfo.width_pt - width).max(0.0));
-        // Sit directly on top of the marker text.
-        let y1 = marker.y0.clamp(height, pinfo.height_pt);
-        let y0 = (y1 - height).max(0.0);
         locations.push((pno, PdfRect::new(x0, y0, x0 + width, y0 + height)));
     }
     Ok(match mode {
@@ -579,14 +580,13 @@ pub fn sign_pdf_bytes(
             .map_err(|e| anyhow!("USB Token ký thất bại (CKM_SHA256_RSA_PKCS): {e}"))
     };
 
-    // Locations already carry the image's own (100 %) size and ratio, so they are used as-is:
-    // the image is never stretched to a drawn box.
     let mut current_pdf = pdf_bytes.to_vec();
     for &(page_index, ui_rect) in locations {
+        let fitted = fit_ui_rect_to_image(ui_rect, signature_image_path)?;
         current_pdf = sign_single_pass(
             &current_pdf,
             page_index,
-            ui_rect,
+            fitted,
             &img_bytes,
             &cert_der,
             reason,
@@ -802,5 +802,4 @@ mod tests {
         assert_eq!(match_provider("libbit4xpki.so"), Some("Ban Cơ yếu Chính phủ (Bit4id)"));
         assert_eq!(match_provider("kernel32.dll"), None);
     }
-
 }

@@ -69,6 +69,10 @@ pub struct PrintOptions {
     pub auto_center: bool,
     pub print_as_image: bool,
     pub grayscale: bool,
+    /// Full driver-validated `DEVMODEW` buffer (`dmSize + dmDriverExtra`) captured from
+    /// the printer's native `Thuộc tính...` (`DocumentPropertiesW`) dialog for `(printer_name, bytes)`.
+    /// Preserves vendor-specific private settings (Canon UFR II/PCL6, Ricoh, HP, etc.).
+    pub driver_devmode: Option<(String, Vec<u8>)>,
 }
 
 impl Default for PrintOptions {
@@ -90,6 +94,7 @@ impl Default for PrintOptions {
             auto_center: true,
             print_as_image: false,
             grayscale: false,
+            driver_devmode: None,
         }
     }
 }
@@ -221,29 +226,165 @@ fn list_printers_windows() -> (Vec<String>, Option<String>) {
     (printers, default_printer)
 }
 
-/// Open the native Windows printer driver preferences dialog (`DocumentPropertiesW`)
-/// and mirror changed orientation / paper size / duplex / copies back into `opts`.
-pub fn open_printer_properties(opts: &mut PrintOptions) -> bool {
+/// Eight-byte aligned buffer holding a Win32 `DEVMODEW` plus its driver-private `dmDriverExtra` tail.
+#[cfg(windows)]
+struct AlignedDevMode {
+    words: Vec<u64>,
+    byte_len: usize,
+}
+
+#[cfg(windows)]
+impl AlignedDevMode {
+    fn zeroed(byte_len: usize) -> Self {
+        let word_len = byte_len.div_ceil(8).max(1);
+        Self {
+            words: vec![0u64; word_len],
+            byte_len,
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let mut s = Self::zeroed(bytes.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), s.words.as_mut_ptr() as *mut u8, bytes.len());
+        }
+        s
+    }
+
+    fn as_ptr(&self) -> *const windows_sys::Win32::Graphics::Gdi::DEVMODEW {
+        self.words.as_ptr() as *const windows_sys::Win32::Graphics::Gdi::DEVMODEW
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut windows_sys::Win32::Graphics::Gdi::DEVMODEW {
+        self.words.as_mut_ptr() as *mut windows_sys::Win32::Graphics::Gdi::DEVMODEW
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        unsafe {
+            std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.byte_len).to_vec()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn paper_size_to_dmpaper(paper_size: &str) -> Option<i16> {
+    match paper_size.trim().to_ascii_lowercase().as_str() {
+        "letter" => Some(1), // DMPAPER_LETTER
+        "legal" => Some(5),  // DMPAPER_LEGAL
+        "a3" => Some(8),     // DMPAPER_A3
+        "a4" => Some(9),     // DMPAPER_A4
+        "a5" => Some(11),    // DMPAPER_A5
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn dmpaper_to_paper_size(code: i16) -> String {
+    match code {
+        1 => "Letter".to_owned(),
+        5 => "Legal".to_owned(),
+        8 => "A3".to_owned(),
+        9 => "A4".to_owned(),
+        11 => "A5".to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_opts_to_devmode(
+    dm: &mut windows_sys::Win32::Graphics::Gdi::DEVMODEW,
+    opts: &PrintOptions,
+    resolved_orient: Option<PrintOrientation>,
+    force_single_copy: bool,
+) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DM_COLLATE, DM_COLOR, DM_COPIES, DM_DUPLEX, DM_ORIENTATION, DM_PAPERLENGTH, DM_PAPERSIZE,
+        DM_PAPERWIDTH,
+    };
+    const DMORIENT_PORTRAIT_VAL: i16 = 1;
+    const DMORIENT_LANDSCAPE_VAL: i16 = 2;
+    const DMDUP_SIMPLEX_VAL: i16 = 1;
+    const DMDUP_VERTICAL_VAL: i16 = 2;
+    const DMDUP_HORIZONTAL_VAL: i16 = 3;
+    const DMCOLOR_MONOCHROME_VAL: i16 = 1;
+
+    // 1. Duplex (1 = Simplex, 2 = Long-Edge / Vertical, 3 = Short-Edge / Horizontal)
+    match opts.duplex {
+        PrintDuplex::None => {
+            dm.dmDuplex = DMDUP_SIMPLEX_VAL;
+            dm.dmFields |= DM_DUPLEX;
+        }
+        PrintDuplex::LongEdge => {
+            dm.dmDuplex = DMDUP_VERTICAL_VAL;
+            dm.dmFields |= DM_DUPLEX;
+        }
+        PrintDuplex::ShortEdge => {
+            dm.dmDuplex = DMDUP_HORIZONTAL_VAL;
+            dm.dmFields |= DM_DUPLEX;
+        }
+        PrintDuplex::Auto => {}
+    }
+
+    // 2. Orientation
+    match resolved_orient.unwrap_or(opts.orientation) {
+        PrintOrientation::Portrait => {
+            dm.Anonymous1.Anonymous1.dmOrientation = DMORIENT_PORTRAIT_VAL;
+            dm.dmFields |= DM_ORIENTATION;
+        }
+        PrintOrientation::Landscape => {
+            dm.Anonymous1.Anonymous1.dmOrientation = DMORIENT_LANDSCAPE_VAL;
+            dm.dmFields |= DM_ORIENTATION;
+        }
+        PrintOrientation::Auto => {}
+    }
+
+    // 3. Paper size (clear custom length/width flags so driver honors standard paper code)
+    if let Some(paper_code) = paper_size_to_dmpaper(&opts.paper_size) {
+        dm.Anonymous1.Anonymous1.dmPaperSize = paper_code;
+        dm.Anonymous1.Anonymous1.dmPaperLength = 0;
+        dm.Anonymous1.Anonymous1.dmPaperWidth = 0;
+        dm.dmFields = (dm.dmFields & !(DM_PAPERLENGTH | DM_PAPERWIDTH)) | DM_PAPERSIZE;
+    }
+
+    // 4. Grayscale / Monochrome hardware hint
+    if opts.grayscale {
+        dm.dmColor = DMCOLOR_MONOCHROME_VAL;
+        dm.dmFields |= DM_COLOR;
+    }
+
+    // 5. Copies & Collate
+    let target_copies = if force_single_copy {
+        1i16
+    } else {
+        opts.copies.clamp(1, 999) as i16
+    };
+    dm.Anonymous1.Anonymous1.dmCopies = target_copies;
+    dm.dmFields |= DM_COPIES;
+    dm.dmCollate = if opts.collate { 1 } else { 0 };
+    dm.dmFields |= DM_COLLATE;
+}
+
+/// Read the selected printer's current default paper size and duplex setting from Windows
+/// so the Print Dialog starts synchronized with the printer's Printing Preferences.
+pub fn sync_printer_defaults(opts: &mut PrintOptions) {
     #[cfg(windows)]
     {
         if opts.printer_name.trim().is_empty() {
-            return false;
+            return;
         }
-        use windows_sys::Win32::Graphics::Gdi::{
-            DEVMODEW, DM_COPIES, DM_DUPLEX, DM_ORIENTATION, DM_PAPERSIZE,
-        };
+        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, DM_DUPLEX, DM_PAPERSIZE};
         use windows_sys::Win32::Graphics::Printing::{
             ClosePrinter, DocumentPropertiesW, OpenPrinterW,
         };
         const DM_OUT_BUFFER: u32 = 0x0000_0002;
-        const DM_IN_PROMPT: u32 = 0x0000_0004;
+
         let wide_name = to_wide(&opts.printer_name);
         unsafe {
             let mut handle = std::ptr::null_mut();
             if OpenPrinterW(wide_name.as_ptr(), &mut handle, std::ptr::null()) == 0
                 || handle.is_null()
             {
-                return false;
+                return;
             }
             let size = DocumentPropertiesW(
                 std::ptr::null_mut(),
@@ -253,63 +394,271 @@ pub fn open_printer_properties(opts: &mut PrintOptions) -> bool {
                 std::ptr::null(),
                 0,
             );
-            let mut updated = false;
             if size >= std::mem::size_of::<DEVMODEW>() as i32 {
-                let mut buf = vec![0u8; size as usize];
-                let dm_ptr = buf.as_mut_ptr() as *mut DEVMODEW;
-                (*dm_ptr).dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                let mut aligned = AlignedDevMode::zeroed(size as usize);
+                (*aligned.as_mut_ptr()).dmSize = std::mem::size_of::<DEVMODEW>() as u16;
                 if DocumentPropertiesW(
                     std::ptr::null_mut(),
                     handle,
                     wide_name.as_ptr(),
-                    dm_ptr,
+                    aligned.as_mut_ptr(),
                     std::ptr::null(),
                     DM_OUT_BUFFER,
                 ) >= 0
                 {
-                    let res = DocumentPropertiesW(
-                        std::ptr::null_mut(),
+                    let dm = &*aligned.as_ptr();
+                    if (dm.dmFields & DM_DUPLEX) != 0 {
+                        opts.duplex = match dm.dmDuplex {
+                            1 => PrintDuplex::None,
+                            2 => PrintDuplex::LongEdge,
+                            3 => PrintDuplex::ShortEdge,
+                            _ => PrintDuplex::Auto,
+                        };
+                    }
+                    if (dm.dmFields & DM_PAPERSIZE) != 0 {
+                        let ps = dmpaper_to_paper_size(dm.Anonymous1.Anonymous1.dmPaperSize);
+                        if ps != "auto" {
+                            opts.paper_size = ps;
+                        }
+                    }
+                }
+            }
+            ClosePrinter(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = opts;
+    }
+}
+
+/// Build a full driver-validated `DEVMODEW` buffer (`dmSize + dmDriverExtra`) for `opts`.
+///
+/// Crucially calls `DocumentPropertiesW(..., DM_IN_BUFFER | DM_OUT_BUFFER)` after modifying
+/// `dmDuplex` / `dmOrientation` / `dmPaperSize` / `dmColor` so enterprise printer drivers
+/// (Canon UFR II / PCL6, Ricoh, Konica Minolta, HP UPD, etc.) synchronize the public duplex
+/// setting into their private `dmDriverExtra` bytes before `CreateDCW` is invoked.
+#[cfg(windows)]
+fn build_printer_devmode_windows(
+    opts: &PrintOptions,
+    resolved_orient: Option<PrintOrientation>,
+    force_single_copy: bool,
+) -> Option<AlignedDevMode> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, DM_DUPLEX};
+    use windows_sys::Win32::Graphics::Printing::{
+        ClosePrinter, DocumentPropertiesW, OpenPrinterW,
+    };
+    const DM_OUT_BUFFER: u32 = 0x0000_0002;
+    const DM_IN_BUFFER: u32 = 0x0000_0008;
+
+    let wide_name = to_wide(&opts.printer_name);
+    unsafe {
+        let mut handle = std::ptr::null_mut();
+        if OpenPrinterW(wide_name.as_ptr(), &mut handle, std::ptr::null()) == 0 || handle.is_null()
+        {
+            return None;
+        }
+        let size = DocumentPropertiesW(
+            std::ptr::null_mut(),
+            handle,
+            wide_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
+        );
+        if size < std::mem::size_of::<DEVMODEW>() as i32 {
+            ClosePrinter(handle);
+            return None;
+        }
+        let byte_len = size as usize;
+
+        // Start from the user's `Thuộc tính...` DEVMODEW buffer if it belongs to the same printer;
+        // otherwise fetch the printer's full default DEVMODEW (public + private dmDriverExtra).
+        let mut aligned = if let Some((ref saved_printer, ref saved_bytes)) = opts.driver_devmode
+            && saved_printer.eq_ignore_ascii_case(&opts.printer_name)
+            && saved_bytes.len() == byte_len
+        {
+            AlignedDevMode::from_bytes(saved_bytes)
+        } else {
+            let mut fresh = AlignedDevMode::zeroed(byte_len);
+            (*fresh.as_mut_ptr()).dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if DocumentPropertiesW(
+                std::ptr::null_mut(),
+                handle,
+                wide_name.as_ptr(),
+                fresh.as_mut_ptr(),
+                std::ptr::null(),
+                DM_OUT_BUFFER,
+            ) < 0
+            {
+                ClosePrinter(handle);
+                return None;
+            }
+            fresh
+        };
+
+        apply_opts_to_devmode(
+            &mut *aligned.as_mut_ptr(),
+            opts,
+            resolved_orient,
+            force_single_copy,
+        );
+
+        // Ask the printer driver to validate and sync public fields (especially dmDuplex!)
+        // into its private dmDriverExtra structure.
+        let mut merged = AlignedDevMode::from_bytes(&aligned.to_bytes());
+        let merge_rc = DocumentPropertiesW(
+            std::ptr::null_mut(),
+            handle,
+            wide_name.as_ptr(),
+            merged.as_mut_ptr(),
+            aligned.as_ptr(),
+            DM_IN_BUFFER | DM_OUT_BUFFER,
+        );
+        ClosePrinter(handle);
+
+        let mut final_dm = if merge_rc >= 0 { merged } else { aligned };
+        // Ensure explicit duplex choice stays set on public DEVMODEW as well
+        match opts.duplex {
+            PrintDuplex::None => {
+                (*final_dm.as_mut_ptr()).dmDuplex = 1;
+                (*final_dm.as_mut_ptr()).dmFields |= DM_DUPLEX;
+            }
+            PrintDuplex::LongEdge => {
+                (*final_dm.as_mut_ptr()).dmDuplex = 2;
+                (*final_dm.as_mut_ptr()).dmFields |= DM_DUPLEX;
+            }
+            PrintDuplex::ShortEdge => {
+                (*final_dm.as_mut_ptr()).dmDuplex = 3;
+                (*final_dm.as_mut_ptr()).dmFields |= DM_DUPLEX;
+            }
+            PrintDuplex::Auto => {}
+        }
+        Some(final_dm)
+    }
+}
+
+/// Open the native Windows printer driver preferences dialog (`DocumentPropertiesW`)
+/// pre-populated with `opts`, preserve the returned full `DEVMODEW` (`dmSize + dmDriverExtra`),
+/// and mirror changed orientation / paper size / duplex / copies / grayscale back into `opts`.
+pub fn open_printer_properties(opts: &mut PrintOptions) -> bool {
+    #[cfg(windows)]
+    {
+        if opts.printer_name.trim().is_empty() {
+            return false;
+        }
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, DM_COLLATE, DM_COLOR, DM_COPIES, DM_DUPLEX, DM_ORIENTATION, DM_PAPERSIZE,
+        };
+        use windows_sys::Win32::Graphics::Printing::{
+            ClosePrinter, DocumentPropertiesW, OpenPrinterW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        const DM_OUT_BUFFER: u32 = 0x0000_0002;
+        const DM_IN_PROMPT: u32 = 0x0000_0004;
+        const DM_IN_BUFFER: u32 = 0x0000_0008;
+
+        let wide_name = to_wide(&opts.printer_name);
+        unsafe {
+            let parent_hwnd = GetForegroundWindow();
+            let mut handle = std::ptr::null_mut();
+            if OpenPrinterW(wide_name.as_ptr(), &mut handle, std::ptr::null()) == 0
+                || handle.is_null()
+            {
+                return false;
+            }
+            let size = DocumentPropertiesW(
+                parent_hwnd,
+                handle,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+            );
+            let mut updated = false;
+            if size >= std::mem::size_of::<DEVMODEW>() as i32 {
+                let byte_len = size as usize;
+                let mut in_dm = if let Some((ref saved_printer, ref saved_bytes)) = opts.driver_devmode
+                    && saved_printer.eq_ignore_ascii_case(&opts.printer_name)
+                    && saved_bytes.len() == byte_len
+                {
+                    AlignedDevMode::from_bytes(saved_bytes)
+                } else {
+                    let mut fresh = AlignedDevMode::zeroed(byte_len);
+                    (*fresh.as_mut_ptr()).dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                    if DocumentPropertiesW(
+                        parent_hwnd,
                         handle,
                         wide_name.as_ptr(),
-                        dm_ptr,
-                        dm_ptr as *const DEVMODEW,
-                        DM_IN_PROMPT | DM_OUT_BUFFER,
-                    );
-                    if res == 1 {
-                        // IDOK
-                        let dm = &*dm_ptr;
-                        let fields = dm.dmFields;
-                        if (fields & DM_ORIENTATION) != 0 {
-                            let orient = dm.Anonymous1.Anonymous1.dmOrientation;
-                            opts.orientation = if orient == 2 {
-                                PrintOrientation::Landscape
-                            } else {
-                                PrintOrientation::Portrait
-                            };
-                        }
-                        if (fields & DM_PAPERSIZE) != 0 {
-                            opts.paper_size = match dm.Anonymous1.Anonymous1.dmPaperSize {
-                                1 => "Letter".to_owned(),
-                                5 => "Legal".to_owned(),
-                                8 => "A3".to_owned(),
-                                9 => "A4".to_owned(),
-                                11 => "A5".to_owned(),
-                                _ => "auto".to_owned(),
-                            };
-                        }
-                        if (fields & DM_DUPLEX) != 0 {
-                            opts.duplex = match dm.dmDuplex {
-                                1 => PrintDuplex::None,
-                                2 => PrintDuplex::LongEdge,
-                                3 => PrintDuplex::ShortEdge,
-                                _ => PrintDuplex::Auto,
-                            };
-                        }
-                        if (fields & DM_COPIES) != 0 {
-                            opts.copies = (dm.Anonymous1.Anonymous1.dmCopies.max(1)) as u32;
-                        }
-                        updated = true;
+                        fresh.as_mut_ptr(),
+                        std::ptr::null(),
+                        DM_OUT_BUFFER,
+                    ) < 0
+                    {
+                        ClosePrinter(handle);
+                        return false;
                     }
+                    fresh
+                };
+
+                // Pre-apply current dialog options into `in_dm` and let driver merge before prompting
+                apply_opts_to_devmode(&mut *in_dm.as_mut_ptr(), opts, None, false);
+                let mut merged_in = AlignedDevMode::from_bytes(&in_dm.to_bytes());
+                if DocumentPropertiesW(
+                    parent_hwnd,
+                    handle,
+                    wide_name.as_ptr(),
+                    merged_in.as_mut_ptr(),
+                    in_dm.as_ptr(),
+                    DM_IN_BUFFER | DM_OUT_BUFFER,
+                ) >= 0
+                {
+                    in_dm = merged_in;
+                }
+
+                let mut out_dm = AlignedDevMode::from_bytes(&in_dm.to_bytes());
+                let res = DocumentPropertiesW(
+                    parent_hwnd,
+                    handle,
+                    wide_name.as_ptr(),
+                    out_dm.as_mut_ptr(),
+                    in_dm.as_ptr(),
+                    DM_IN_BUFFER | DM_IN_PROMPT | DM_OUT_BUFFER,
+                );
+                if res == 1 {
+                    // IDOK: mirror public fields AND store full private DEVMODEW buffer for printing!
+                    let dm = &*out_dm.as_ptr();
+                    let fields = dm.dmFields;
+                    if (fields & DM_ORIENTATION) != 0 {
+                        let orient = dm.Anonymous1.Anonymous1.dmOrientation;
+                        opts.orientation = if orient == 2 {
+                            PrintOrientation::Landscape
+                        } else {
+                            PrintOrientation::Portrait
+                        };
+                    }
+                    if (fields & DM_PAPERSIZE) != 0 {
+                        opts.paper_size = dmpaper_to_paper_size(dm.Anonymous1.Anonymous1.dmPaperSize);
+                    }
+                    if (fields & DM_DUPLEX) != 0 {
+                        opts.duplex = match dm.dmDuplex {
+                            1 => PrintDuplex::None,
+                            2 => PrintDuplex::LongEdge,
+                            3 => PrintDuplex::ShortEdge,
+                            _ => PrintDuplex::Auto,
+                        };
+                    }
+                    if (fields & DM_COPIES) != 0 {
+                        opts.copies = (dm.Anonymous1.Anonymous1.dmCopies.max(1)) as u32;
+                    }
+                    if (fields & DM_COLLATE) != 0 {
+                        opts.collate = dm.dmCollate != 0;
+                    }
+                    if (fields & DM_COLOR) != 0 {
+                        opts.grayscale = dm.dmColor == 1;
+                    }
+                    opts.driver_devmode = Some((opts.printer_name.clone(), out_dm.to_bytes()));
+                    updated = true;
                 }
             }
             ClosePrinter(handle);
@@ -384,106 +733,28 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Whether the physical sheet must be landscape for a page of this size.
-/// This is the single source of truth shared by the print dialog preview and the
-/// real print job, so both can never disagree.
-pub fn target_landscape(page_w: f32, page_h: f32, orientation: PrintOrientation) -> bool {
-    match orientation {
-        PrintOrientation::Portrait => false,
-        PrintOrientation::Landscape => true,
-        // Auto: follow the page itself (wide page -> wide sheet).
-        PrintOrientation::Auto => page_w > page_h,
-    }
-}
-
 #[cfg(windows)]
-fn paper_dm_id(paper: &str) -> Option<i16> {
-    // DMPAPER_* identifiers understood by every Windows printer driver.
-    match paper.trim().to_ascii_lowercase().as_str() {
-        "letter" => Some(1),
-        "legal" => Some(5),
-        "a3" => Some(8),
-        "a4" => Some(9),
-        "a5" => Some(11),
-        _ => None, // "auto" -> keep the driver default paper
-    }
-}
-
-/// Build a driver-validated DEVMODE with the requested paper size and orientation.
-#[cfg(windows)]
-fn devmode_for(printer: &str, paper: &str, landscape: bool) -> Option<Vec<u8>> {
-    use windows_sys::Win32::Graphics::Gdi::{
-        DEVMODEW, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERSIZE, DMORIENT_LANDSCAPE,
-        DMORIENT_PORTRAIT,
-    };
-    use windows_sys::Win32::Graphics::Printing::{
-        ClosePrinter, DocumentPropertiesW, OpenPrinterW,
-    };
-
-    let device = to_wide(printer);
-    unsafe {
-        let mut handle = std::ptr::null_mut();
-        if OpenPrinterW(device.as_ptr(), &mut handle, std::ptr::null()) == 0 || handle.is_null() {
-            return None;
+fn rotate_bgra_90_cw(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let nw = h;
+    let nh = w;
+    let mut dst = vec![0u8; nw * nh * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let nx = h - 1 - y;
+            let ny = x;
+            let si = (y * w + x) * 4;
+            let di = (ny * nw + nx) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
-        let size = DocumentPropertiesW(
-            std::ptr::null_mut(),
-            handle,
-            device.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            0,
-        );
-        let mut result = None;
-        if size >= std::mem::size_of::<DEVMODEW>() as i32 {
-            let mut buf = vec![0u8; size as usize];
-            let dm_ptr = buf.as_mut_ptr() as *mut DEVMODEW;
-            (*dm_ptr).dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-            // 1. Fill the driver's current defaults.
-            if DocumentPropertiesW(
-                std::ptr::null_mut(),
-                handle,
-                device.as_ptr(),
-                dm_ptr,
-                std::ptr::null(),
-                DM_OUT_BUFFER,
-            ) >= 0
-            {
-                // 2. Apply the requested orientation (and paper size when not Auto).
-                (*dm_ptr).dmFields |= DM_ORIENTATION;
-                (*dm_ptr).Anonymous1.Anonymous1.dmOrientation = if landscape {
-                    DMORIENT_LANDSCAPE as i16
-                } else {
-                    DMORIENT_PORTRAIT as i16
-                };
-                if let Some(paper_id) = paper_dm_id(paper) {
-                    (*dm_ptr).dmFields |= DM_PAPERSIZE;
-                    (*dm_ptr).Anonymous1.Anonymous1.dmPaperSize = paper_id;
-                }
-                // 3. Let the driver validate/merge the result for this device.
-                if DocumentPropertiesW(
-                    std::ptr::null_mut(),
-                    handle,
-                    device.as_ptr(),
-                    dm_ptr,
-                    dm_ptr as *const DEVMODEW,
-                    DM_IN_BUFFER | DM_OUT_BUFFER,
-                ) >= 0
-                {
-                    result = Some(buf);
-                }
-            }
-        }
-        ClosePrinter(handle);
-        result
     }
+    (dst, nw, nh)
 }
 
 #[cfg(windows)]
 fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> Result<usize> {
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DeleteDC,
-        GetDeviceCaps, HORZRES, LOGPIXELSX, LOGPIXELSY, ResetDCW, SRCCOPY, StretchDIBits, VERTRES,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps,
+        HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, StretchDIBits, VERTRES,
     };
     use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 
@@ -492,49 +763,58 @@ fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> 
     let doc_name = to_wide("Tron PDF Viewer Document");
 
     let page_infos = pdf_engine::get_page_infos(pdf_bytes)?;
-    let copies = opts.copies.max(1);
 
-    // Resolve the full print order up-front so the sheet orientation can follow each page.
-    let mut order: Vec<usize> = Vec::with_capacity(pages.len() * copies as usize);
-    if opts.collate {
-        for _ in 0..copies {
-            order.extend(pages.iter().copied());
+    // When Orientation is Auto and Auto-Rotate is enabled, if ALL selected pages share the same
+    // orientation (e.g. all landscape), orient the printer DEVMODEW to match so duplex binding
+    // (LongEdge / ShortEdge) matches the document naturally; mixed documents rotate per page bitmap.
+    let resolved_orient = if opts.orientation == PrintOrientation::Auto && opts.auto_rotate {
+        let all_landscape = pages
+            .iter()
+            .filter_map(|&p| page_infos.get(p))
+            .all(|pi| pi.width_pt > pi.height_pt);
+        let all_portrait = pages
+            .iter()
+            .filter_map(|&p| page_infos.get(p))
+            .all(|pi| pi.width_pt <= pi.height_pt);
+        if all_landscape {
+            Some(PrintOrientation::Landscape)
+        } else if all_portrait {
+            Some(PrintOrientation::Portrait)
+        } else {
+            None
         }
     } else {
-        for &pno in pages {
-            for _ in 0..copies {
-                order.push(pno);
-            }
-        }
-    }
+        Some(opts.orientation)
+    };
 
-    // Create the printer DC already configured for the first page's paper + orientation,
-    // instead of silently using the driver's default (usually portrait) setup.
-    let first_pno = order.first().copied().unwrap_or(0);
-    let first_land = page_infos
-        .get(first_pno)
-        .map(|p| target_landscape(p.width_pt, p.height_pt, opts.orientation))
-        .unwrap_or(false);
-    let devmode = devmode_for(&opts.printer_name, &opts.paper_size, first_land);
-    let init_dm = devmode
-        .as_ref()
-        .map(|b| b.as_ptr() as *const DEVMODEW)
-        .unwrap_or(std::ptr::null());
+    let devmode_buf = build_printer_devmode_windows(opts, resolved_orient, true);
 
     unsafe {
-        let mut hdc = CreateDCW(driver.as_ptr(), device.as_ptr(), std::ptr::null(), init_dm);
+        let dm_ptr = devmode_buf
+            .as_ref()
+            .map(|b| b.as_ptr())
+            .unwrap_or(std::ptr::null());
+        let mut hdc = CreateDCW(driver.as_ptr(), device.as_ptr(), std::ptr::null(), dm_ptr);
+        if hdc.is_null() && !dm_ptr.is_null() {
+            hdc = CreateDCW(
+                driver.as_ptr(),
+                device.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
         if hdc.is_null() {
             bail!(
                 "Không thể kết nối tới máy in '{}'.",
                 opts.printer_name
             );
         }
-        let mut orientation_supported = devmode.is_some();
-        let mut current_land = if orientation_supported {
-            Some(first_land)
-        } else {
-            None
-        };
+
+        let dev_w = GetDeviceCaps(hdc, HORZRES as i32).max(100);
+        let dev_h = GetDeviceCaps(hdc, VERTRES as i32).max(100);
+        let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72) as f32;
+        let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72) as f32;
+        let dc_is_landscape = dev_w > dev_h;
 
         let di = DOCINFOW {
             cbSize: std::mem::size_of::<DOCINFOW>() as i32,
@@ -544,49 +824,17 @@ fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> 
             fwType: 0,
         };
 
-        let job_id = StartDocW(hdc, &di);
-        if job_id <= 0 {
-            DeleteDC(hdc);
-            bail!("Không thể khởi tạo lệnh in tới '{}'.", opts.printer_name);
-        }
-
         let mut printed_count = 0usize;
+        let copies = opts.copies.max(1);
 
-        for pno in order {
+        let print_one = |pno: usize| -> Result<()> {
             let pinfo = page_infos
                 .get(pno)
                 .ok_or_else(|| anyhow!("Page {pno} missing"))?;
-
-            // Switch the physical sheet orientation when it differs from the previous page.
-            let want_land = target_landscape(pinfo.width_pt, pinfo.height_pt, opts.orientation);
-            if orientation_supported && current_land != Some(want_land) {
-                if let Some(dm) = devmode_for(&opts.printer_name, &opts.paper_size, want_land) {
-                    let new_hdc = ResetDCW(hdc, dm.as_ptr() as *const DEVMODEW);
-                    if !new_hdc.is_null() {
-                        hdc = new_hdc;
-                        current_land = Some(want_land);
-                    }
-                } else {
-                    orientation_supported = false;
-                }
-            }
-
-            // Device metrics must be re-read after a ResetDC (sheet W/H swap).
-            let dev_w = GetDeviceCaps(hdc, HORZRES as i32).max(100);
-            let dev_h = GetDeviceCaps(hdc, VERTRES as i32).max(100);
-            let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(72) as f32;
-            let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY as i32).max(72) as f32;
-            // Render at crisp print resolution: one shared scale factor keeps the page
-            // aspect ratio intact (independent per-axis clamps would distort large pages).
-            const RENDER_SCALE: f32 = 2.5;
-            const MAX_RENDER_SIDE: f32 = 2400.0;
-            let pw_pt = pinfo.width_pt.max(1.0);
-            let ph_pt = pinfo.height_pt.max(1.0);
-            let fit = (MAX_RENDER_SIDE / pw_pt)
-                .min(MAX_RENDER_SIDE / ph_pt)
-                .min(RENDER_SCALE);
-            let rw = ((pw_pt * fit).round() as u32).max(200);
-            let rh = ((ph_pt * fit).round() as u32).max(200);
+            // Render at crisp ~288 DPI print resolution (capped at 3600px to keep memory fast)
+            let render_scale = 4.0_f32;
+            let rw = ((pinfo.width_pt * render_scale).round() as u32).clamp(200, 3600);
+            let rh = ((pinfo.height_pt * render_scale).round() as u32).clamp(200, 3600);
             let rendered = pdf_engine::render_page_rgba(pdf_bytes, pno, rw, rh)?;
 
             // Convert RGBA -> BGRA for Windows DIB (with optional grayscale conversion)
@@ -606,31 +854,49 @@ fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> 
                 }
             }
 
+            let mut img_w = rendered.width;
+            let mut img_h = rendered.height;
+            let mut eff_w_pt = pinfo.width_pt;
+            let mut eff_h_pt = pinfo.height_pt;
+
+            // Auto-rotate mismatched pages in mixed-orientation documents without calling ResetDCW
+            // mid-job (calling ResetDCW between front & back ejects duplex sheets single-sided).
+            let page_is_landscape = pinfo.width_pt > pinfo.height_pt;
+            if opts.orientation == PrintOrientation::Auto
+                && opts.auto_rotate
+                && page_is_landscape != dc_is_landscape
+            {
+                let (rot_bgra, nw, nh) = rotate_bgra_90_cw(&bgra, img_w, img_h);
+                bgra = rot_bgra;
+                img_w = nw;
+                img_h = nh;
+                std::mem::swap(&mut eff_w_pt, &mut eff_h_pt);
+            }
+
             // Compute destination rectangle on printer DC
             let (dest_w, dest_h) = match opts.scaling {
                 PrintScaling::ActualSize => (
-                    (pinfo.width_pt / 72.0 * dpi_x).round() as i32,
-                    (pinfo.height_pt / 72.0 * dpi_y).round() as i32,
+                    (eff_w_pt / 72.0 * dpi_x).round() as i32,
+                    (eff_h_pt / 72.0 * dpi_y).round() as i32,
                 ),
                 PrintScaling::CustomPercent => {
                     let f = opts.custom_scale_pct.clamp(10, 400) as f32 / 100.0;
                     (
-                        (pinfo.width_pt / 72.0 * dpi_x * f).round() as i32,
-                        (pinfo.height_pt / 72.0 * dpi_y * f).round() as i32,
+                        (eff_w_pt / 72.0 * dpi_x * f).round() as i32,
+                        (eff_h_pt / 72.0 * dpi_y * f).round() as i32,
                     )
                 }
                 PrintScaling::ShrinkOversized => {
-                    let nat_w = pinfo.width_pt / 72.0 * dpi_x;
-                    let nat_h = pinfo.height_pt / 72.0 * dpi_y;
+                    let nat_w = eff_w_pt / 72.0 * dpi_x;
+                    let nat_h = eff_h_pt / 72.0 * dpi_y;
                     let s = (dev_w as f32 / nat_w).min(dev_h as f32 / nat_h).min(1.0);
                     ((nat_w * s).round() as i32, (nat_h * s).round() as i32)
                 }
                 PrintScaling::FitToMargins => {
-                    let s = (dev_w as f32 / rendered.width as f32)
-                        .min(dev_h as f32 / rendered.height as f32);
+                    let s = (dev_w as f32 / img_w as f32).min(dev_h as f32 / img_h as f32);
                     (
-                        (rendered.width as f32 * s).round() as i32,
-                        (rendered.height as f32 * s).round() as i32,
+                        (img_w as f32 * s).round() as i32,
+                        (img_h as f32 * s).round() as i32,
                     )
                 }
             };
@@ -648,8 +914,8 @@ fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: rendered.width as i32,
-                    biHeight: -(rendered.height as i32), // top-down DIB
+                    biWidth: img_w as i32,
+                    biHeight: -(img_h as i32), // top-down DIB
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -673,18 +939,57 @@ fn print_pdf_windows(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> 
                 dest_h,
                 0,
                 0,
-                rendered.width as i32,
-                rendered.height as i32,
+                img_w as i32,
+                img_h as i32,
                 bgra.as_ptr() as *const _,
                 &bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
-            EndPage(hdc);
-            printed_count += 1;
+            if EndPage(hdc) <= 0 {
+                bail!("EndPage thất bại ở trang {}", pno + 1);
+            }
+            Ok(())
+        };
+
+        // Run a separate StartDocW..EndDoc per collated copy when copies > 1 so Copy 2's Page 1
+        // never prints on the back side of Copy 1's odd last page on duplex printers!
+        if opts.collate {
+            for _ in 0..copies {
+                let job_id = StartDocW(hdc, &di);
+                if job_id <= 0 {
+                    DeleteDC(hdc);
+                    bail!("Không thể khởi tạo lệnh in tới '{}'.", opts.printer_name);
+                }
+                for &pno in pages {
+                    if let Err(e) = print_one(pno) {
+                        EndDoc(hdc);
+                        DeleteDC(hdc);
+                        return Err(e);
+                    }
+                    printed_count += 1;
+                }
+                EndDoc(hdc);
+            }
+        } else {
+            let job_id = StartDocW(hdc, &di);
+            if job_id <= 0 {
+                DeleteDC(hdc);
+                bail!("Không thể khởi tạo lệnh in tới '{}'.", opts.printer_name);
+            }
+            for &pno in pages {
+                for _ in 0..copies {
+                    if let Err(e) = print_one(pno) {
+                        EndDoc(hdc);
+                        DeleteDC(hdc);
+                        return Err(e);
+                    }
+                    printed_count += 1;
+                }
+            }
+            EndDoc(hdc);
         }
 
-        EndDoc(hdc);
         DeleteDC(hdc);
         Ok(printed_count)
     }
@@ -705,18 +1010,15 @@ fn print_pdf_linux(pdf_bytes: &[u8], pages: &[usize], opts: &PrintOptions) -> Re
     if opts.collate {
         cmd.arg("-o").arg("Collate=True");
     }
-    // Auto follows the first printed page so a landscape PDF is not forced onto a
-    // portrait sheet (which used to shrink the content into the middle of the page).
-    let auto_landscape = pdf_engine::get_page_infos(&subset_pdf)
-        .ok()
-        .and_then(|infos| infos.first().map(|p| p.width_pt > p.height_pt))
-        .unwrap_or(false);
-    let landscape = match opts.orientation {
-        PrintOrientation::Portrait => false,
-        PrintOrientation::Landscape => true,
-        PrintOrientation::Auto => auto_landscape,
-    };
-    cmd.arg("-o").arg(if landscape { "landscape" } else { "portrait" });
+    match opts.orientation {
+        PrintOrientation::Portrait => {
+            cmd.arg("-o").arg("portrait");
+        }
+        PrintOrientation::Landscape => {
+            cmd.arg("-o").arg("landscape");
+        }
+        PrintOrientation::Auto => {}
+    }
     match opts.duplex {
         PrintDuplex::None => {
             cmd.arg("-o").arg("sides=one-sided");
@@ -763,18 +1065,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn orientation_auto_follows_the_page_being_printed() {
-        // Auto: a wide page must go onto a wide sheet (this was the portrait-print bug).
-        assert!(target_landscape(841.89, 595.28, PrintOrientation::Auto));
-        assert!(!target_landscape(595.28, 841.89, PrintOrientation::Auto));
-        // Large custom media boxes (e.g. 84.96 x 60.62 cm) are detected as landscape too.
-        assert!(target_landscape(2408.0, 1718.0, PrintOrientation::Auto));
-        // Explicit user choices always win over the page shape.
-        assert!(!target_landscape(841.89, 595.28, PrintOrientation::Portrait));
-        assert!(target_landscape(595.28, 841.89, PrintOrientation::Landscape));
-    }
-
-    #[test]
     fn native_list_printers_runs_without_console() {
         let (printers, def) = list_printers();
         if let Some(d) = def {
@@ -782,6 +1072,77 @@ mod tests {
                 printers.iter().any(|p| p.eq_ignore_ascii_case(&d)),
                 "default printer {d:?} should be present in printer list"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn devmode_duplex_orientation_and_paper_apply_to_real_printer_dc() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateDCW, DM_DUPLEX, DM_ORIENTATION, DM_PAPERSIZE, DeleteDC, GetDeviceCaps, HORZRES,
+            VERTRES,
+        };
+
+        let (printers, def) = list_printers();
+        let Some(printer_name) = def.or_else(|| printers.into_iter().next()) else {
+            return;
+        };
+
+        let mut opts = PrintOptions {
+            printer_name: printer_name.clone(),
+            duplex: PrintDuplex::LongEdge,
+            orientation: PrintOrientation::Landscape,
+            paper_size: "A4".to_owned(),
+            copies: 3,
+            collate: true,
+            grayscale: true,
+            ..PrintOptions::default()
+        };
+
+        let dm_buf = build_printer_devmode_windows(&opts, Some(PrintOrientation::Landscape), true)
+            .expect("should build driver-validated DEVMODEW for installed printer");
+        unsafe {
+            let dm = &*dm_buf.as_ptr();
+            assert_ne!(dm.dmFields & DM_DUPLEX, 0);
+            assert_eq!(dm.dmDuplex, 2, "LongEdge must map to DMDUP_VERTICAL (2)");
+            assert_ne!(dm.dmFields & DM_ORIENTATION, 0);
+            assert_eq!(dm.Anonymous1.Anonymous1.dmOrientation, 2);
+            assert_ne!(dm.dmFields & DM_PAPERSIZE, 0);
+            assert_eq!(dm.Anonymous1.Anonymous1.dmPaperSize, 9);
+            assert_eq!(dm.Anonymous1.Anonymous1.dmCopies, 1);
+
+            let driver = to_wide("WINSPOOL");
+            let device = to_wide(&printer_name);
+            let hdc = CreateDCW(
+                driver.as_ptr(),
+                device.as_ptr(),
+                std::ptr::null(),
+                dm_buf.as_ptr(),
+            );
+            assert!(!hdc.is_null(), "CreateDCW with validated DEVMODEW must succeed");
+            let w_land = GetDeviceCaps(hdc, HORZRES as i32);
+            let h_land = GetDeviceCaps(hdc, VERTRES as i32);
+            DeleteDC(hdc);
+            assert!(
+                w_land > h_land,
+                "Landscape DEVMODEW DC must have HORZRES ({w_land}) > VERTRES ({h_land})"
+            );
+        }
+
+        // Verify ShortEdge (3) and Simplex/None (1) as well
+        opts.duplex = PrintDuplex::ShortEdge;
+        let dm_short = build_printer_devmode_windows(&opts, Some(PrintOrientation::Portrait), true)
+            .expect("ShortEdge DEVMODEW");
+        unsafe {
+            assert_eq!((*dm_short.as_ptr()).dmDuplex, 3);
+        }
+
+        opts.duplex = PrintDuplex::None;
+        let dm_simplex =
+            build_printer_devmode_windows(&opts, Some(PrintOrientation::Portrait), true)
+                .expect("Simplex DEVMODEW");
+        unsafe {
+            assert_eq!((*dm_simplex.as_ptr()).dmDuplex, 1);
         }
     }
 }

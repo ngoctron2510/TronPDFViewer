@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+use egui::Color32;
 use regex::Regex;
 
 use crate::qt_colors::QT_NAMED_COLORS;
@@ -370,19 +371,19 @@ pub fn hex_to_rgb_f(hex_color: &str) -> (f32, f32, f32) {
     )
 }
 
-pub fn hex_to_rgba_u8(hex_color: &str) -> (u8, u8, u8, u8) {
+pub fn hex_to_color32(hex_color: &str) -> Color32 {
     if hex_color.eq_ignore_ascii_case("transparent") {
-        return (0, 0, 0, 0);
+        return Color32::TRANSPARENT;
     }
     let (r16, g16, b16) = parse_qcolor_rgb16(hex_color);
-    ((r16 >> 8) as u8, (g16 >> 8) as u8, (b16 >> 8) as u8, 255)
+    Color32::from_rgb((r16 >> 8) as u8, (g16 >> 8) as u8, (b16 >> 8) as u8)
 }
 
-pub fn rgba_u8_to_hex(r: u8, g: u8, b: u8, a: u8) -> String {
-    if a == 0 {
+pub fn color32_to_hex(c: Color32) -> String {
+    if c.a() == 0 {
         return "transparent".to_owned();
     }
-    format!("#{:02X}{:02X}{:02X}", r, g, b)
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
 
 type FontCacheKey = (String, bool, bool);

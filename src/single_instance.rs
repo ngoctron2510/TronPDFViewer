@@ -47,18 +47,18 @@ pub struct SingleInstanceGuard {
 }
 
 struct ServerShared {
-    wakeup_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    egui_ctx: Mutex<Option<egui::Context>>,
     stop: AtomicBool,
     #[cfg(windows)]
     main_hwnd: AtomicIsize,
 }
 
 impl SingleInstanceGuard {
-    /// Attach a UI wakeup callback once the GUI initializes so incoming IPC
+    /// Attach the `egui::Context` once `eframe` initializes so incoming IPC
     /// messages immediately wake up the UI loop even when the window is idle.
-    pub fn attach_wakeup(&self, cb: impl Fn() + Send + Sync + 'static) {
-        if let Ok(mut slot) = self.shared.wakeup_cb.lock() {
-            *slot = Some(Box::new(cb));
+    pub fn attach_egui_context(&self, ctx: egui::Context) {
+        if let Ok(mut slot) = self.shared.egui_ctx.lock() {
+            *slot = Some(ctx);
         }
     }
 
@@ -235,7 +235,7 @@ pub fn acquire_or_forward_with_name(server_name: &str, files: &[PathBuf]) -> Sin
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             rx,
             shared: Arc::new(ServerShared {
-                wakeup_cb: Mutex::new(None),
+                egui_ctx: Mutex::new(None),
                 stop: AtomicBool::new(false),
             }),
         })
@@ -282,10 +282,10 @@ fn notify_primary(shared: &ServerShared) {
             win32::activate_and_raise_window(hwnd);
         }
     }
-    if let Ok(slot) = shared.wakeup_cb.lock()
-        && let Some(ref cb) = *slot
+    if let Ok(slot) = shared.egui_ctx.lock()
+        && let Some(ref ctx) = *slot
     {
-        cb();
+        ctx.request_repaint();
     }
 }
 
@@ -384,7 +384,7 @@ mod win32 {
             if pipe != INVALID_HANDLE_VALUE {
                 let (tx, rx) = mpsc::channel();
                 let shared = Arc::new(ServerShared {
-                    wakeup_cb: Mutex::new(None),
+                    egui_ctx: Mutex::new(None),
                     stop: AtomicBool::new(false),
                     main_hwnd: AtomicIsize::new(0),
                 });
@@ -419,7 +419,7 @@ mod win32 {
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             rx,
             shared: Arc::new(ServerShared {
-                wakeup_cb: Mutex::new(None),
+                egui_ctx: Mutex::new(None),
                 stop: AtomicBool::new(false),
                 main_hwnd: AtomicIsize::new(0),
             }),
@@ -994,7 +994,7 @@ mod unix_ipc {
             if let Ok(listener) = UnixListener::bind(&sock_path) {
                 let (tx, rx) = mpsc::channel();
                 let shared = Arc::new(ServerShared {
-                    wakeup_cb: Mutex::new(None),
+                    egui_ctx: Mutex::new(None),
                     stop: AtomicBool::new(false),
                 });
                 let shared_bg = Arc::clone(&shared);
@@ -1032,7 +1032,7 @@ mod unix_ipc {
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             rx,
             shared: Arc::new(ServerShared {
-                wakeup_cb: Mutex::new(None),
+                egui_ctx: Mutex::new(None),
                 stop: AtomicBool::new(false),
             }),
             socket_path: sock_path,

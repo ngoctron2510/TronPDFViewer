@@ -4,41 +4,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use gpui_kit::RenderImage;
-use image::{Frame, RgbaImage};
-use smallvec::SmallVec;
+use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::pdf_engine::{
     self, PageAnnotInfo, PageInfo, PdfLink, PdfRect, SearchMatch, WordBox, create_empty_a4_pdf,
 };
 use crate::settings::ViewMode;
 use crate::signatures::{self, SignatureInfo};
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Vec2f {
-    pub x: f32,
-    pub y: f32,
-}
-
-impl Vec2f {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
-    pub const fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-}
-
-/// Convert raw RGBA pixels (from PDFium) into a GPUI `RenderImage` (BGRA byte order).
-pub fn rgba_to_render_image(width: usize, height: usize, mut rgba: Vec<u8>) -> Option<Arc<RenderImage>> {
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2); // RGBA -> BGRA for GPUI
-    }
-    let buf = RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-    let frame = Frame::new(buf);
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1))))
-}
 
 /// Maximum RAM budget for undo+redo snapshots per tab (~256 MB, matching V1.5).
 const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
@@ -54,7 +28,7 @@ pub struct RenderCacheKey {
 }
 
 pub struct CachedTexture {
-    pub image: Arc<RenderImage>,
+    pub handle: TextureHandle,
     pub last_used_frame: u64,
     pub is_high_res: bool,
 }
@@ -84,7 +58,7 @@ pub struct DocumentTab {
     pub view_mode: ViewMode,
 
     // Scroll state (in logical canvas pixels)
-    pub scroll_offset: Vec2f,
+    pub scroll_offset: egui::Vec2,
     pub pending_scroll_to_page: Option<usize>,
     pub pending_scroll_to_y: Option<f32>,
 
@@ -130,7 +104,7 @@ impl DocumentTab {
             current_page: 0,
             zoom,
             view_mode,
-            scroll_offset: Vec2f::ZERO,
+            scroll_offset: egui::Vec2::ZERO,
             pending_scroll_to_page: None,
             pending_scroll_to_y: None,
             undo_stack: VecDeque::new(),
@@ -167,7 +141,7 @@ impl DocumentTab {
             current_page: 0,
             zoom,
             view_mode,
-            scroll_offset: Vec2f::ZERO,
+            scroll_offset: egui::Vec2::ZERO,
             pending_scroll_to_page: None,
             pending_scroll_to_y: None,
             undo_stack: VecDeque::new(),
@@ -370,12 +344,7 @@ impl DocumentTab {
         }
     }
 
-    pub fn zoom_by(&mut self, factor: f32) {
-        let next = self.zoom * factor;
-        self.set_zoom(next);
-    }
-
-    pub fn fit_page(&mut self, viewport_size: Vec2f) {
+    pub fn fit_page(&mut self, viewport_size: egui::Vec2) {
         if let Some(p) = self.pages.get(self.current_page) {
             let sx = ((viewport_size.x - 40.0).max(100.0)) / (p.width_pt * (96.0 / 72.0));
             let sy = ((viewport_size.y - 40.0).max(100.0)) / (p.height_pt * (96.0 / 72.0));
@@ -384,7 +353,7 @@ impl DocumentTab {
     }
 
     /// Compute page rectangles in canvas logical coordinates (96 DPI base = 4/3 px/pt).
-    pub fn compute_layout(&self, viewport_width: f32) -> (Vec<PageLayoutRect>, Vec2f) {
+    pub fn compute_layout(&self, viewport_width: f32) -> (Vec<PageLayoutRect>, egui::Vec2) {
         let pt_to_px = (96.0 / 72.0) * self.zoom;
         let gap = 14.0_f32;
         let mut rects = Vec::new();
@@ -429,7 +398,7 @@ impl DocumentTab {
             }
         }
 
-        (rects, Vec2f::new(max_w, y.max(100.0)))
+        (rects, egui::vec2(max_w, y.max(100.0)))
     }
 
     pub fn ensure_words(&mut self, page_index: usize) -> &[WordBox] {
@@ -518,19 +487,19 @@ impl DocumentTab {
         self.go_to_page(target_p);
     }
 
-    /// Retrieve or render a crisp HiDPI page `RenderImage` with bounded LRU eviction.
+    /// Retrieve or render a crisp HiDPI page texture with bounded LRU eviction.
     /// If `defer_rerender` is true (e.g. during window/fullscreen resize transition),
-    /// reuses the best existing cached image for this `(page_index, revision)` to avoid flicker.
-    pub fn get_or_render_image(
+    /// reuses the best existing cached texture for this `(page_index, revision)` to avoid flicker.
+    pub fn get_or_render_texture(
         &mut self,
+        ctx: &egui::Context,
         page_index: usize,
         logical_w: f32,
         logical_h: f32,
-        scale_factor: f32,
         defer_rerender: bool,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<egui::TextureId> {
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        let dpr = scale_factor.clamp(1.0, 2.5);
+        let dpr = ctx.pixels_per_point().clamp(1.0, 2.5);
         // Supersample slightly for crisp typography at <= 125% zoom
         let ss = if self.zoom <= 1.25 { 1.35 } else { 1.0 };
         let px_w = ((logical_w * dpr * ss).round() as u32).clamp(32, 3072);
@@ -545,7 +514,7 @@ impl DocumentTab {
 
         if let Some(entry) = self.textures.get_mut(&key) {
             entry.last_used_frame = self.frame_counter;
-            return Some(Arc::clone(&entry.image));
+            return Some(entry.handle.id());
         }
 
         // Reuse existing texture for same page & revision during active window resize/fullscreen transition
@@ -557,7 +526,7 @@ impl DocumentTab {
                 .max_by_key(|(k, _)| k.width_px)
                 .map(|(_, v)| {
                     v.last_used_frame = self.frame_counter;
-                    Arc::clone(&v.image)
+                    v.handle.id()
                 })
         {
             return Some(best);
@@ -565,11 +534,15 @@ impl DocumentTab {
 
         // Render via PDFium
         let rendered = pdf_engine::render_page_rgba(&self.pdf_bytes, page_index, px_w, px_h).ok()?;
-        let image = rgba_to_render_image(rendered.width, rendered.height, rendered.rgba)?;
+        let color_img =
+            ColorImage::from_rgba_unmultiplied([rendered.width, rendered.height], &rendered.rgba);
+        let tex_name = format!("pdf_tab{}_p{}_r{}_{}x{}", self.id, page_index, self.revision, px_w, px_h);
+        let handle = ctx.load_texture(tex_name, color_img, TextureOptions::LINEAR);
+        let tid = handle.id();
         self.textures.insert(
             key,
             CachedTexture {
-                image: Arc::clone(&image),
+                handle,
                 last_used_frame: self.frame_counter,
                 is_high_res: true,
             },
@@ -589,7 +562,7 @@ impl DocumentTab {
             }
         }
 
-        Some(image)
+        Some(tid)
     }
 
     pub fn matches_on_page(&self, page_index: usize) -> Vec<(usize, &PdfRect)> {

@@ -1,10 +1,9 @@
-//! Tron PDF Viewer & Editor v1.6 — Pure Rust native desktop application powered by Zed GPUI.
+//! Tron PDF Viewer & Editor v1.5 — Pure Rust native desktop application.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod canvas;
-mod dialog_views;
 mod dialogs;
 mod digital_signing;
 mod document_tab;
@@ -20,104 +19,161 @@ mod translations_table;
 mod utils;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui_kit::*;
+use egui::{FontData, FontDefinitions, FontFamily, IconData, Visuals};
 
-use crate::app::{
-    APP_NAME, APP_VERSION, CloseTab, CopySelection, DismissModal, FocusSearch, NewDocument,
-    NextPage, OpenFile, OpenPrintDialog, PdfViewerApp, PrevPage, RedoAction, SaveFile, SaveFileAs,
-    ToggleSidebar, ToggleTheme, UndoAction, ZoomIn, ZoomOut, ZoomReset,
-};
-use crate::settings::AppSettings;
-use crate::single_instance::SingleInstanceOutcome;
+use crate::app::{APP_NAME, PdfViewerApp};
+use crate::utils::{egui_font_family_key, get_system_font_path};
 
-fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+/// Load Vietnamese-capable system TrueType fonts into egui:
+/// - Default UI proportional font (`Segoe UI` / `Arial` / `DejaVu Sans`)
+/// - Named font families for every selectable editor font & Bold/Italic style so the inline
+///   Typewriter / Text Box editor renders with the EXACT same font as the committed PDF text!
+fn install_vietnamese_fonts(ctx: &egui::Context) {
+    use std::collections::HashMap;
 
-    // Collect initial PDF file paths passed on command line (Windows Explorer double-click / CLI)
+    let mut fonts = FontDefinitions::default();
+    let mut path_to_data_key: HashMap<String, String> = HashMap::new();
+
+    let mut load_path = |path: &str| -> Option<String> {
+        if let Some(existing) = path_to_data_key.get(path) {
+            return Some(existing.clone());
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let data_key = format!("sysfont_{}", path_to_data_key.len());
+        fonts
+            .font_data
+            .insert(data_key.clone(), Arc::new(FontData::from_owned(bytes)));
+        path_to_data_key.insert(path.to_owned(), data_key.clone());
+        Some(data_key)
+    };
+
+    // 1. Default UI proportional font with full Vietnamese coverage
+    let mut ui_data_key: Option<String> = None;
+    for family in ["Segoe UI", "Arial", "Tahoma", "Times New Roman", "DejaVu Sans"] {
+        if let Some(path) = get_system_font_path(family, false, false)
+            && let Some(key) = load_path(&path)
+        {
+            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+                prop.insert(0, key.clone());
+            }
+            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+                mono.push(key.clone());
+            }
+            ui_data_key = Some(key);
+            break;
+        }
+    }
+
+    // 2. Register every editor font family x Bold/Italic variant as its own named FontFamily
+    let families = [
+        "Times New Roman",
+        "Arial",
+        "Calibri",
+        "Segoe UI",
+        "Tahoma",
+        "Courier New",
+    ];
+    let default_prop_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for fam in families {
+        for bold in [false, true] {
+            for italic in [false, true] {
+                let fam_key = egui_font_family_key(fam, bold, italic);
+                let mut chain = Vec::new();
+                if let Some(path) = get_system_font_path(fam, bold, italic)
+                    && let Some(data_key) = load_path(&path)
+                {
+                    chain.push(data_key);
+                }
+                if let Some(ref ui_k) = ui_data_key
+                    && !chain.contains(ui_k)
+                {
+                    chain.push(ui_k.clone());
+                }
+                for fb in &default_prop_chain {
+                    if !chain.contains(fb) {
+                        chain.push(fb.clone());
+                    }
+                }
+                fonts
+                    .families
+                    .insert(FontFamily::Name(Arc::from(fam_key)), chain);
+            }
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn load_window_icon() -> Option<Arc<IconData>> {
+    let icon_bytes = include_bytes!("../assets/app_icon.ico");
+    let img = image::load_from_memory(icon_bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
+fn main() -> eframe::Result<()> {
+    env_logger::init();
+    single_instance::init_app_user_model_id();
+
     let initial_files: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|p| p.exists())
+        .filter(|p| p.is_file())
+        .map(|p| single_instance::normalize_open_path(&p))
         .collect();
 
-    // Single-instance check: forward files to existing window if already running
+    // Single-instance check BEFORE creating any window: if an instance is already
+    // running, forward the PDF file path(s) over IPC and exit immediately so the
+    // running window opens them in new tabs (matching the Python V1.5 behavior).
     let ipc_guard = match single_instance::acquire_or_forward(&initial_files) {
-        SingleInstanceOutcome::ForwardedToExisting => return,
-        SingleInstanceOutcome::Primary(guard) => guard,
+        single_instance::SingleInstanceOutcome::Primary(guard) => guard,
+        single_instance::SingleInstanceOutcome::ForwardedToExisting => return Ok(()),
     };
 
-    let settings = AppSettings::load();
+    let app_settings = settings::AppSettings::load();
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size([1280.0, 840.0])
+        .with_min_inner_size([800.0, 560.0])
+        .with_drag_and_drop(true);
 
-            // Global keyboard shortcuts
-            cx.bind_keys([
-                KeyBinding::new("ctrl-o", OpenFile, Some("PdfViewer")),
-                KeyBinding::new("ctrl-n", NewDocument, Some("PdfViewer")),
-                KeyBinding::new("ctrl-s", SaveFile, Some("PdfViewer")),
-                KeyBinding::new("ctrl-shift-s", SaveFileAs, Some("PdfViewer")),
-                KeyBinding::new("ctrl-p", OpenPrintDialog, Some("PdfViewer")),
-                KeyBinding::new("ctrl-c", CopySelection, Some("PdfViewer")),
-                KeyBinding::new("escape", DismissModal, Some("PdfViewer")),
-                KeyBinding::new("ctrl-w", CloseTab, Some("PdfViewer")),
-                KeyBinding::new("ctrl-f", FocusSearch, Some("PdfViewer")),
-                KeyBinding::new("ctrl-=", ZoomIn, Some("PdfViewer")),
-                KeyBinding::new("ctrl-+", ZoomIn, Some("PdfViewer")),
-                KeyBinding::new("ctrl--", ZoomOut, Some("PdfViewer")),
-                KeyBinding::new("ctrl-0", ZoomReset, Some("PdfViewer")),
-                KeyBinding::new("ctrl-z", UndoAction, Some("PdfViewer")),
-                KeyBinding::new("ctrl-y", RedoAction, Some("PdfViewer")),
-                KeyBinding::new("pageup", PrevPage, Some("PdfViewer")),
-                KeyBinding::new("pagedown", NextPage, Some("PdfViewer")),
-                KeyBinding::new("ctrl-b", ToggleSidebar, Some("PdfViewer")),
-                KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("PdfViewer")),
-            ]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
-            let window_bounds = if settings.window_maximized {
-                WindowBounds::Maximized(Bounds::centered(
-                    None,
-                    size(px(1280.0), px(820.0)),
-                    cx,
-                ))
-            } else {
-                WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.0), px(820.0)),
-                    cx,
-                ))
-            };
+    // Always create a clean centered Normal window first so egui-winit's initial `inner_size`
+    // never shrinks a `WS_MAXIMIZE` window to 1280x840; `PdfViewerApp` then cleanly maximizes
+    // via Win32 `ShowWindow(SW_SHOWMAXIMIZED)` while keeping the centered normal restore rect!
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        ..Default::default()
+    };
 
-            let options = WindowOptions {
-                window_bounds: Some(window_bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(format!("{APP_NAME} v{APP_VERSION}").into()),
-                    ..Default::default()
-                }),
-                focus: true,
-                show: true,
-                ..Default::default()
-            };
-
-            let initial_files_clone = initial_files.clone();
-            let settings_clone = settings.clone();
-
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    PdfViewerApp::new(
-                        settings_clone,
-                        initial_files_clone,
-                        ipc_guard,
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .expect("Không thể mở cửa sổ GPUI");
-
-            cx.activate(true);
-        });
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| {
+            // Light theme matching V1.5 PDF-XChange Viewer look
+            cc.egui_ctx.set_visuals(Visuals::light());
+            install_vietnamese_fonts(&cc.egui_ctx);
+            ipc_guard.attach_egui_context(cc.egui_ctx.clone());
+            Ok(Box::new(PdfViewerApp::new(
+                app_settings,
+                initial_files,
+                ipc_guard,
+            )))
+        }),
+    )
 }

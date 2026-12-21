@@ -48,17 +48,15 @@ fn main() {
 
     #[cfg(windows)]
     {
-        // GPUI debug builds require more than Windows MSVC's default 1 MB main thread stack.
-        println!("cargo:rustc-link-arg=/STACK:8388608");
         if Path::new("assets/app_icon.ico").exists() {
             let mut res = winres::WindowsResource::new();
             res.set_icon("assets/app_icon.ico");
             res.set("ProductName", "Tron PDF Viewer");
-            res.set("FileDescription", "Tron PDF Viewer & Editor v1.6 (GPUI Pure Rust)");
+            res.set("FileDescription", "Tron PDF Viewer & Editor v1.5 (Pure Rust)");
             res.set("CompanyName", "Tron");
             res.set("LegalCopyright", "Copyright (c) 2026 Tron");
-            res.set("ProductVersion", "1.6.0.0");
-            res.set("FileVersion", "1.6.0.0");
+            res.set("ProductVersion", "1.5.0.0");
+            res.set("FileVersion", "1.5.0.0");
             if let Err(e) = res.compile() {
                 println!("cargo:warning=Failed to compile Windows resources: {e}");
             }

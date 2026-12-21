@@ -58,29 +58,6 @@ impl PdfRect {
     pub fn intersects(&self, other: &PdfRect) -> bool {
         self.x0 <= other.x1 && self.x1 >= other.x0 && self.y0 <= other.y1 && self.y1 >= other.y0
     }
-
-    pub fn center(&self) -> (f32, f32) {
-        ((self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5)
-    }
-}
-
-/// Shrink `rect` to the given width/height `aspect` ratio, centering the result inside it
-/// (letterboxing) so an image is never stretched.
-pub fn fit_rect_to_aspect(rect: PdfRect, aspect: f32) -> PdfRect {
-    if !aspect.is_finite() || aspect <= 0.0 {
-        return rect;
-    }
-    let bw = rect.width().max(1.0);
-    let bh = rect.height().max(1.0);
-    if bw / bh > aspect {
-        let new_w = bh * aspect;
-        let dx = (bw - new_w) * 0.5;
-        PdfRect::new(rect.x0 + dx, rect.y0, rect.x1 - dx, rect.y1)
-    } else {
-        let new_h = bw / aspect;
-        let dy = (bh - new_h) * 0.5;
-        PdfRect::new(rect.x0, rect.y0 + dy, rect.x1, rect.y1 - dy)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1432,6 +1409,119 @@ pub fn delete_pages(pdf_bytes: &[u8], page_indices: &[usize]) -> Result<Vec<u8>>
     let del_vec: Vec<u32> = unique.into_iter().collect();
     doc.delete_pages(&del_vec);
     doc.prune_objects();
+    save_lopdf_doc(&mut doc)
+}
+
+/// Reorder pages of a PDF document according to `new_order` (a permutation of `0..total_pages`).
+///
+/// Materializes any inherited `/MediaBox`, `/CropBox`, `/Resources`, and `/Rotate` attributes from
+/// intermediate `/Pages` nodes before rebuilding `/Kids` so page appearance, annotations, fonts,
+/// bookmarks, and internal destinations stay 100% lossless.
+pub fn reorder_pages(pdf_bytes: &[u8], new_order: &[usize]) -> Result<Vec<u8>> {
+    let mut doc = load_lopdf_resilient(pdf_bytes)?;
+    let pages_map = doc.get_pages();
+    let total = pages_map.len();
+    if total == 0 {
+        bail!("Tài liệu không có trang nào để sắp xếp.");
+    }
+    if new_order.len() != total {
+        bail!(
+            "Số lượng trang sắp xếp ({}) không khớp tổng số trang của tài liệu ({}).",
+            new_order.len(),
+            total
+        );
+    }
+
+    let mut seen = vec![false; total];
+    for &idx in new_order {
+        if idx >= total {
+            bail!("Chỉ số trang {} vượt quá phạm vi tài liệu ({} trang).", idx + 1, total);
+        }
+        if seen[idx] {
+            bail!("Trang {} bị lặp lại trong danh sách sắp xếp.", idx + 1);
+        }
+        seen[idx] = true;
+    }
+
+    if new_order.iter().enumerate().all(|(i, &p)| i == p) {
+        return Ok(pdf_bytes.to_vec());
+    }
+
+    // Materialize inherited attributes from intermediate /Pages nodes before flattening under root /Pages
+    let all_pids: Vec<ObjectId> = pages_map.values().copied().collect();
+    for pid in all_pids {
+        let (has_media, has_crop, has_res, has_rot) = doc
+            .get_dictionary(pid)
+            .map(|d| {
+                (
+                    d.get(b"MediaBox").is_ok(),
+                    d.get(b"CropBox").is_ok(),
+                    d.get(b"Resources").is_ok(),
+                    d.get(b"Rotate").is_ok(),
+                )
+            })
+            .unwrap_or((true, true, true, true));
+
+        if !has_media || !has_crop || !has_res || !has_rot {
+            let mut inh_media: Option<Object> = None;
+            let mut inh_crop: Option<Object> = None;
+            let mut inh_res: Option<Object> = None;
+            let mut inh_rot: Option<Object> = None;
+            let mut cur = doc
+                .get_dictionary(pid)
+                .ok()
+                .and_then(|d| d.get(b"Parent").ok())
+                .and_then(|o| o.as_reference().ok());
+            let mut guard = 0;
+            while let Some(anc_id) = cur
+                && guard < 16
+            {
+                guard += 1;
+                let Ok(anc) = doc.get_dictionary(anc_id) else {
+                    break;
+                };
+                if !has_media && inh_media.is_none() && let Ok(v) = anc.get(b"MediaBox") {
+                    inh_media = Some(v.clone());
+                }
+                if !has_crop && inh_crop.is_none() && let Ok(v) = anc.get(b"CropBox") {
+                    inh_crop = Some(v.clone());
+                }
+                if !has_res && inh_res.is_none() && let Ok(v) = anc.get(b"Resources") {
+                    inh_res = Some(v.clone());
+                }
+                if !has_rot && inh_rot.is_none() && let Ok(v) = anc.get(b"Rotate") {
+                    inh_rot = Some(v.clone());
+                }
+                cur = anc.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+            }
+            if let Ok(pdict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                if let Some(v) = inh_media {
+                    pdict.set("MediaBox", v);
+                }
+                if let Some(v) = inh_crop {
+                    pdict.set("CropBox", v);
+                }
+                if let Some(v) = inh_res {
+                    pdict.set("Resources", v);
+                }
+                if let Some(v) = inh_rot {
+                    pdict.set("Rotate", v);
+                }
+            }
+        }
+    }
+
+    let mut ordered_ids = Vec::with_capacity(total);
+    for &orig_idx in new_order {
+        let pnum = (orig_idx + 1) as u32;
+        let pid = pages_map
+            .get(&pnum)
+            .copied()
+            .ok_or_else(|| anyhow!("Không tìm thấy đối tượng trang {}.", orig_idx + 1))?;
+        ordered_ids.push(pid);
+    }
+
+    set_ordered_pages(&mut doc, ordered_ids)?;
     save_lopdf_doc(&mut doc)
 }
 
@@ -4322,27 +4412,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fit_rect_to_aspect_keeps_ratio_and_centers() {
-        // Wide image (2:1) inside a square box -> letterboxed vertically, centered.
-        let fitted = fit_rect_to_aspect(PdfRect::new(10.0, 20.0, 110.0, 120.0), 2.0);
-        assert!((fitted.width() - 100.0).abs() < 0.01);
-        assert!((fitted.height() - 50.0).abs() < 0.01);
-        assert!((fitted.y0 - 45.0).abs() < 0.01);
-        assert!((fitted.y1 - 95.0).abs() < 0.01);
-
-        // Tall image (0.5:1) inside the same square box -> letterboxed horizontally.
-        let fitted = fit_rect_to_aspect(PdfRect::new(10.0, 20.0, 110.0, 120.0), 0.5);
-        assert!((fitted.width() - 50.0).abs() < 0.01);
-        assert!((fitted.height() - 100.0).abs() < 0.01);
-        assert!((fitted.x0 - 35.0).abs() < 0.01);
-        assert!((fitted.x1 - 85.0).abs() < 0.01);
-
-        // Invalid aspect leaves the rectangle untouched.
-        let rect = PdfRect::new(1.0, 2.0, 3.0, 4.0);
-        assert_eq!(fit_rect_to_aspect(rect, 0.0), rect);
-    }
-
-    #[test]
     fn empty_pdf_page_ops_roundtrip() {
         let pdf = create_empty_a4_pdf();
         let meta = get_document_metadata(&pdf).unwrap();
@@ -5020,6 +5089,35 @@ mod tests {
                 .as_ref()
                 .is_some_and(|m| m.leader.is_some())
         );
+    }
+
+    #[test]
+    fn reorder_pages_roundtrip_preserves_content_and_annotations() {
+        // Create 3 distinct pages with different dimensions and per-page annotations
+        let p0 = create_empty_pdf_with_size(400.0, 600.0);
+        let p0_1 = insert_empty_pages(&p0, 500.0, 700.0, 1, 1).unwrap();
+        let p0_1_2 = insert_empty_pages(&p0_1, 800.0, 600.0, 1, 2).unwrap();
+
+        let with_a0 = add_sticky_note(&p0_1_2, 0, (50.0, 50.0), "Trang goc 1", "#FBC02D").unwrap();
+        let with_a1 = add_sticky_note(&with_a0, 1, (60.0, 60.0), "Trang goc 2", "#1976D2").unwrap();
+        let with_a2 = add_sticky_note(&with_a1, 2, (70.0, 70.0), "Trang goc 3", "#D32F2F").unwrap();
+
+        // Reorder [2, 0, 1] -> original page 3 becomes #1, page 1 becomes #2, page 2 becomes #3
+        let reordered = reorder_pages(&with_a2, &[2, 0, 1]).expect("reorder_pages should succeed");
+        let infos = get_page_infos(&reordered).unwrap();
+        assert_eq!(infos.len(), 3);
+        assert!((infos[0].width_pt - 800.0).abs() < 0.5);
+        assert!((infos[1].width_pt - 400.0).abs() < 0.5);
+        assert!((infos[2].width_pt - 500.0).abs() < 0.5);
+
+        assert_eq!(list_page_annotations(&reordered, 0)[0].contents, "Trang goc 3");
+        assert_eq!(list_page_annotations(&reordered, 1)[0].contents, "Trang goc 1");
+        assert_eq!(list_page_annotations(&reordered, 2)[0].contents, "Trang goc 2");
+
+        // Invalid duplicate or out-of-range orders must return Err cleanly
+        assert!(reorder_pages(&reordered, &[0, 0, 1]).is_err());
+        assert!(reorder_pages(&reordered, &[0, 1]).is_err());
+        assert!(reorder_pages(&reordered, &[0, 1, 5]).is_err());
     }
 
     #[cfg(embedded_pdfium)]

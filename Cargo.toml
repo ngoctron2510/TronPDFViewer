@@ -3,7 +3,7 @@ name = "tron-pdf-viewer"
 version = "1.5.0"
 edition = "2024"
 authors = ["Tron PDF Viewer"]
-description = "Tron PDF Viewer & Editor v1.6 — Pure Rust native desktop application (GPUI + pdfium-render + lopdf + PKCS#11)"
+description = "Tron PDF Viewer & Editor v1.5 — Pure Rust native desktop application (egui + pdfium-render + lopdf + PKCS#11)"
 build = "build.rs"
 
 [[bin]]
@@ -11,9 +11,9 @@ name = "tron-pdf-viewer"
 path = "src/main.rs"
 
 [dependencies]
-# Native GPU-accelerated GUI framework (Zed GPUI + GPUI Component via gpui-kit)
-gpui-kit = "0.12.0"
-smallvec = "1.13"
+# Native GUI framework (cross-platform Windows + Linux, HiDPI, IME Unicode support)
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
 
 # PDF Rendering (high-DPI rasterization, text/word geometry, links, search)
 pdfium-render = "0.8"
