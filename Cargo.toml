@@ -1,0 +1,80 @@
+[package]
+name = "tron-pdf-viewer"
+version = "1.5.0"
+edition = "2024"
+authors = ["Tron PDF Viewer"]
+description = "Tron PDF Viewer & Editor v1.6 — Pure Rust native desktop application (GPUI + pdfium-render + lopdf + PKCS#11)"
+build = "build.rs"
+
+[[bin]]
+name = "tron-pdf-viewer"
+path = "src/main.rs"
+
+[dependencies]
+# Native GPU-accelerated GUI framework (Zed GPUI + GPUI Component via gpui-kit)
+gpui-kit = "0.12.0"
+smallvec = "1.13"
+
+# PDF Rendering (high-DPI rasterization, text/word geometry, links, search)
+pdfium-render = "0.8"
+
+# Pure-Rust PDF structural manipulation (page ops, annotations, FreeText, attachments, signatures)
+lopdf = "0.34"
+
+# Pure-Rust PKCS#11 USB Token & CMS / X.509 cryptography
+cryptoki = "0.10"
+cms = "0.2"
+der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
+x509-cert = { version = "0.2", features = ["builder"] }
+spki = "0.7"
+const-oid = { version = "0.9", features = ["db"] }
+sha1 = "0.10"
+sha2 = "0.10"
+digest = "0.10"
+
+# Image encoding/decoding & clipboard & native file dialogs & OS integration
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
+rfd = "0.15"
+arboard = "3.4"
+open = "5.3"
+directories = "5.0"
+
+# General utilities
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+chrono = { version = "0.4", features = ["clock"] }
+uuid = { version = "1.11", features = ["v4"] }
+anyhow = "1.0"
+hex = "0.4"
+flate2 = "1.0"
+ttf-parser = "0.25"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+flate2 = "1.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
