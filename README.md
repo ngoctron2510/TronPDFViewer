@@ -1,6 +1,6 @@
-# Tron PDF Viewer & Editor v1.5 — Pure Rust Edition
+# Tron PDF Viewer & Editor  — Pure Rust Edition
 
-Phiên bản viết mới **100% thuần Rust** của **Tron PDF Viewer & Editor v1.5** (không phụ thuộc Python, PyQt6, PyMuPDF hay PyHanko), đóng gói thành **1 tệp thực thi độc lập duy nhất (~15 MB)** chạy trực tiếp trên **Windows x64** và **Linux x64**.
+Phiên bản viết mới **100% thuần Rust** của **Tron PDF Viewer & Editor** (không phụ thuộc Python, PyQt6, PyMuPDF hay PyHanko), đóng gói thành **1 tệp thực thi độc lập duy nhất (~15 MB)** chạy trực tiếp trên **Windows x64** và **Linux x64**.
 
 ---
 
@@ -18,7 +18,7 @@ Phiên bản viết mới **100% thuần Rust** của **Tron PDF Viewer & Editor
 
 ---
 
-## ✨ Điểm nhấn tính năng V1.5 Pure Rust
+## ✨ Điểm nhấn tính năng
 
 - **Xem & Điều hướng**: Multi-tab (tab đang mở tô vàng `#FFF9C4`), kéo-thả tệp `.pdf`, chế độ xem cuộn liên tục (*Continuous*) & từng trang (*Single*), tìm kiếm toàn văn, nhận diện liên kết nội bộ & plain URL, Toàn màn hình (`F11`/`Esc`), ghi nhớ trạng thái cửa sổ (**Maximize / Normal**).
 - **19 Công cụ Chú thích & Soạn thảo trực tiếp**:
